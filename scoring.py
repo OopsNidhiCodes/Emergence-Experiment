@@ -49,6 +49,8 @@ def raw_files():
     """
     return sorted(RESULTS_DIR.glob("raw_outputs*.jsonl"))
 TASKS_PATH = Path(__file__).parent / "data" / "tasks.json"
+# benchmark_extra.py writes data/tasks_tree.json and data/tasks_mchain.json
+EXTRA_TASK_PATHS = sorted((Path(__file__).parent / "data").glob("tasks_*.json"))
 
 # Answers appearing in the few-shot exemplars (see FEWSHOT_EXEMPLARS in
 # benchmark.py). Small models frequently just echo one of these instead of
@@ -103,7 +105,16 @@ def dropped_operand_values(expression):
     return {a * c, b * c}
 
 
-def classify(true_answer, predicted, expression):
+def classify(true_answer, predicted, expression, intermediates=None):
+    """
+    intermediates=None -> original behaviour (main benchmark, left-to-right
+    chains): partial_step via prefix_values(), dropped_operand via the
+    (a+b)*c pattern.
+    intermediates=[...] -> items from benchmark_extra.py (trees, shuffled-
+    operator chains). The left-to-right prefix and the (a+b)*c pattern are not
+    defined for them, so partial_step means "equals a non-final step value of
+    THIS item" and dropped_operand is not assigned.
+    """
     if predicted is None:
         return "no_answer"
     try:
@@ -120,11 +131,14 @@ def classify(true_answer, predicted, expression):
     # exclude values that are simply operands copied from the question --
     # otherwise stripping the expression all the way down to a bare number
     # would mislabel operand-copying as partial algorithm acquisition.
-    prefixes = prefix_values(expression) - {true_val} - operands
+    if intermediates is None:
+        prefixes = prefix_values(expression) - {true_val} - operands
+    else:
+        prefixes = {int(v) for v in intermediates} - {true_val} - operands
     if pred_val in prefixes:
         return "partial_step"
 
-    if pred_val in dropped_operand_values(expression):
+    if intermediates is None and pred_val in dropped_operand_values(expression):
         return "dropped_operand"
 
     if pred_val in operands:
@@ -157,12 +171,16 @@ def main():
         print(f"  {f.name}  ({n} rows)")
     print()
 
-    expr_by_id, ops_by_id = {}, {}
-    if TASKS_PATH.exists():
-        for t in json.loads(TASKS_PATH.read_text()):
+    expr_by_id, ops_by_id, inter_by_id = {}, {}, {}
+    for path in [TASKS_PATH] + EXTRA_TASK_PATHS:
+        if not path.exists():
+            continue
+        for t in json.loads(path.read_text()):
             expr_by_id[t["id"]] = t["expression"]
             if t.get("operations"):
                 ops_by_id[t["id"]] = t["operations"]
+            if "intermediates" in t:          # only benchmark_extra items have it
+                inter_by_id[t["id"]] = t["intermediates"]
 
     records = []
     for f in files:
@@ -173,7 +191,8 @@ def main():
     # warn about duplicate rows (same model+shots+task run twice)
     seen = defaultdict(int)
     for r in records:
-        seen[(r["model"], r.get("shots"), bool(r.get("scratchpad")), r["task_id"])] += 1
+        seen[(r["model"], r.get("shots"), bool(r.get("scratchpad")),
+              r.get("benchmark", "main"), r["task_id"])] += 1
     dupes = sum(1 for v in seen.values() if v > 1)
     if dupes:
         print("=" * 70)
@@ -194,7 +213,9 @@ def main():
 
     for r in records:
         expr = expr_by_id.get(r["task_id"], "")
-        r["error_type"] = classify(r["true_answer"], r["predicted_answer"], expr)
+        r["benchmark"] = r.get("benchmark", "main")
+        r["error_type"] = classify(r["true_answer"], r["predicted_answer"], expr,
+                                   inter_by_id.get(r["task_id"]))
         # Attach the operation sequence from tasks.json. inference.py does not
         # write this field, so joining it here lets the operation-aware
         # compounding test run without re-running inference.

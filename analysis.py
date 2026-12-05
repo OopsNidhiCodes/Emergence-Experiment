@@ -54,6 +54,9 @@ MODEL_SIZE_MAP = {
     "Qwen/Qwen3-1.7B-Base": 1.7e9,
     "Qwen/Qwen3-4B-Base": 4.0e9,
     "Qwen/Qwen3-8B-Base": 8.0e9,
+    # --- Llama 3.2 base models (third family) ---
+    "meta-llama/Llama-3.2-1B": 1.24e9,
+    "meta-llama/Llama-3.2-3B": 3.21e9,
     # --- Pythia (controlled scaling suite) ---
     "EleutherAI/pythia-70m": 70e6,
     "EleutherAI/pythia-160m": 160e6,
@@ -101,7 +104,12 @@ def sigmoid(x_log, L, k, x0):
 # ---------------- data loading ----------------
 
 def family_of(model_name):
-    return "qwen" if model_name.lower().startswith("qwen") else "pythia"
+    name = model_name.lower()
+    if name.startswith("qwen"):
+        return "qwen"
+    if "llama" in name:
+        return "llama"
+    return "pythia"
 
 
 def load(shots=None, exclude_heldout=False, scratchpad=None, family=None):
@@ -117,6 +125,11 @@ def load(shots=None, exclude_heldout=False, scratchpad=None, family=None):
         if scratchpad is not None and bool(r.get("scratchpad")) != scratchpad:
             continue
         if family is not None and family_of(r["model"]) != family:
+            continue
+        # Rows from benchmark_extra.py (tree, mchain) are analysed by
+        # analysis_extra.py. Keeping them out here leaves every number in the
+        # paper's tables unchanged.
+        if r.get("benchmark", "main") != "main":
             continue
         if exclude_heldout and r.get("held_out"):
             continue
@@ -461,7 +474,7 @@ def main():
                     help="analyse ONLY scratchpad rows")
     ap.add_argument("--no_scratchpad", dest="scratchpad", action="store_false",
                     help="analyse ONLY standard (non-scratchpad) rows")
-    ap.add_argument("--family", choices=["pythia", "qwen"], default=None,
+    ap.add_argument("--family", choices=["pythia", "qwen", "llama"], default=None,
                     help="restrict to one model family. The families are NOT "
                          "pooled by default in interpretation: Pythia is a "
                          "controlled scaling suite, Qwen3 is not.")

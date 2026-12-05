@@ -32,8 +32,17 @@ RESULTS_DIR = Path(__file__).parent / "results"
 DEFAULT_OUT = "raw_outputs.jsonl"
 
 
-def load_tasks():
-    return json.loads(DATA_PATH.read_text())
+def benchmark_name(tasks_path):
+    """'main' for data/tasks.json, else the file stem minus a 'tasks_' prefix
+    (data/tasks_tree.json -> 'tree'). Stored on every output row."""
+    if tasks_path is None or Path(tasks_path).resolve() == DATA_PATH.resolve():
+        return "main"
+    stem = Path(tasks_path).stem
+    return stem[len("tasks_"):] if stem.startswith("tasks_") else stem
+
+
+def load_tasks(tasks_path=None):
+    return json.loads(Path(tasks_path or DATA_PATH).read_text())
 
 
 def get_answer_log_prob(model, tokenizer, prompt, answer, device):
@@ -115,8 +124,9 @@ def extract_answer(text):
     return match.group(0) if match else None
 
 
-def drop_existing(out_path, model_name, shots, scratchpad=False):
-    """Remove previously-written rows for this (model, shots) pair."""
+def drop_existing(out_path, model_name, shots, scratchpad=False, benchmark="main"):
+    """Remove previously-written rows for this (model, shots, benchmark) triple.
+    Rows without a 'benchmark' field (written before --tasks existed) are 'main'."""
     if not out_path.exists():
         return 0
     kept, dropped = [], 0
@@ -125,7 +135,8 @@ def drop_existing(out_path, model_name, shots, scratchpad=False):
             continue
         r = json.loads(line)
         if (r.get("model") == model_name and r.get("shots") == shots
-                and bool(r.get("scratchpad")) == bool(scratchpad)):
+                and bool(r.get("scratchpad")) == bool(scratchpad)
+                and r.get("benchmark", "main") == benchmark):
             dropped += 1
         else:
             kept.append(line)
@@ -134,7 +145,7 @@ def drop_existing(out_path, model_name, shots, scratchpad=False):
 
 
 def run_model(model_name, shots, overwrite, out_name=DEFAULT_OUT, fp16=False,
-              scratchpad=False):
+              scratchpad=False, tasks_path=None):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -148,12 +159,18 @@ def run_model(model_name, shots, overwrite, out_name=DEFAULT_OUT, fp16=False,
     model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype).to(device)
     model.eval()
 
-    tasks = load_tasks()
+    tasks = load_tasks(tasks_path)
+    bench = benchmark_name(tasks_path)
+    print(f"  benchmark: {bench}  ({len(tasks)} items)")
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    # A non-main benchmark gets its own default output file; scoring.py reads
+    # every raw_outputs*.jsonl, so nothing else needs to change.
+    if bench != "main" and out_name == DEFAULT_OUT:
+        out_name = f"raw_outputs_{bench}.jsonl"
     out_path = RESULTS_DIR / out_name
 
     if overwrite:
-        n = drop_existing(out_path, model_name, shots, scratchpad)
+        n = drop_existing(out_path, model_name, shots, scratchpad, bench)
         if n:
             print(f"  removed {n} previous rows for this model/shots pair")
 
@@ -178,13 +195,14 @@ def run_model(model_name, shots, overwrite, out_name=DEFAULT_OUT, fp16=False,
                 "model": model_name,
                 "shots": shots,
                 "scratchpad": scratchpad,
+                "benchmark": bench,
                 "dtype": str(dtype).replace("torch.", ""),
                 "task_id": t["id"],
                 "tier": t["tier"],
                 "axis": t["axis"],
                 "num_steps": t["num_steps"],
                 "operations": t.get("operations"),
-                "held_out": t["held_out"],
+                "held_out": t.get("held_out", False),
                 "prompt": prompt,
                 "true_answer": t["answer"],
                 "generated_text": generated,
@@ -213,7 +231,10 @@ def main():
                              "itself a result, and few-shot is what makes the "
                              "induction-head probe task-relevant.")
     parser.add_argument("--overwrite", action="store_true",
-                        help="clear previous rows for this (model, shots) pair first")
+                        help="clear previous rows for this (model, shots, benchmark) first")
+    parser.add_argument("--tasks", default=None,
+                        help="task file to run instead of data/tasks.json, e.g. "
+                             "data/tasks_tree.json. data/tasks.json is never modified.")
     parser.add_argument("--scratchpad", action="store_true",
                         help="supply every intermediate result except the last, so the "
                              "model performs only the final operation. Tests whether "
@@ -231,7 +252,7 @@ def main():
                              "analysis.py reads every results/raw_outputs*.jsonl automatically.")
     args = parser.parse_args()
     run_model(args.model, args.shots, args.overwrite, args.out, args.fp16,
-              args.scratchpad)
+              args.scratchpad, args.tasks)
 
 
 if __name__ == "__main__":
